@@ -606,97 +606,36 @@ def _ok_at(r: dict, crit: str, x: int, p: str = "priority"):
     return True if r.get("last_x") is not None and x <= r["last_x"] else None
 
 
-def _split_scale(a: float, b: float, log_width: float, tail_factor: float):
-    """x axis that is linear on [0, a], logarithmic on [a, b] (drawn `log_width` units wide)
-    and linear again above b, compressed by `tail_factor`."""
-    import numpy as np
-    k = log_width / np.log(b / a)
-
-    def fwd(x):
-        x = np.asarray(x, dtype=float)
-        xl = np.clip(x, a, b)
-        return np.where(x <= a, x, np.where(x <= b, a + k * np.log(xl / a), a + log_width + (x - b) * tail_factor))
-
-    def inv(y):
-        y = np.asarray(y, dtype=float)
-        yl = np.clip(y, a, a + log_width)
-        return np.where(y <= a, y, np.where(y <= a + log_width, a * np.exp((yl - a) / k),
-                                            b + (y - a - log_width) / tail_factor))
-    return fwd, inv
-
-
 def survival(sp: dict, res: list[dict], path: str) -> str:
-    """Success rate: share of the systems that pass each check, against x; the deadline check
-    once per subscriber queue policy. The x axis is linear up to `survival_linear_to` (70),
-    logarithmic up to just before the first publisher reaches full load, and linear again (compressed)
-    until every publisher has: so the publisher limit is shown as well. All lines dashed."""
-    import math
-    from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter
-    pub = [r["limits"].get("pub_util") for r in res if r["limits"].get("pub_util") is not None]
-    a = float(sp.get("survival_linear_to", 70))
-    split = bool(pub) and sp["mode"] == "count" and min(pub) > a + 50
-    if split:
-        b = float(50 * math.floor((min(pub) - 1) / 50))            # log part ends before the first publisher fails
-        x_end = 10 * math.ceil((max(pub) + 1) / 10)
-    else:
-        x_end = _x_end(res)
+    """Schedulability ratio: share of the systems in which every transaction meets its
+    deadline, against x, once per subscriber queue policy. Linear x axis up to
+    `survival_x_max` (default 70). All lines dashed, one point per x."""
+    x_end = int(sp.get("survival_x_max", 70))
     xs = [x for x in sorted({s["x"] for r in res for s in r["steps"]}) if x <= x_end]
     pols = policies(sp)
-    fig, ax = plt.subplots(figsize=(3.5, 2.5))
-    if split:
-        log_marks = {100, 150, 200, 250, 300}
-        marks = {x for x in xs if x <= a or (x <= b and x in log_marks) or (x > b and x % 10 == 0)}
-    else:
-        marks = None
+    fig, ax = plt.subplots(figsize=(3.5, 2.3))
 
-    def curve(crit, p="priority"):
+    def curve(p):
         xx, ys = [], []
         for x in xs:
-            known = [v for v in (_ok_at(r, crit, x, p) for r in res) if v is not None]
+            known = [v for v in (_ok_at(r, "deadline", x, p) for r in res) if v is not None]
             if len(known) >= max(1, len(res) // 10):
                 xx.append(x)
                 ys.append(100 * sum(known) / len(known))
         return xx, ys
 
-    for crit in ("pub_util", "sub_util"):
-        _dashed(ax, *curve(crit), COLOR[crit], LIMIT_NAME[crit], mark_at=marks)
     for p in pols:
-        name = LIMIT_NAME["deadline"] + (f", {QUEUE_NAME[p]}" if len(pols) > 1 else "")
-        dl, al = curve("deadline", p), curve("all", p)
-        _dashed(ax, *dl, COLOR["deadline"], name, p, mark_at=marks)
-        if al != dl:
-            _dashed(ax, *al, "#000000", LIMIT_NAME["all"] + (f", {QUEUE_NAME[p]}" if len(pols) > 1 else ""), p,
-                    mark_at=marks)
+        _dashed(ax, *curve(p), COLOR["deadline"], {"priority": "Priority queue", "fifo": "FIFO queue"}[p], p)
     if sp["mode"] == "data":                              # seeds stop when a WG reaches the MTU
         _dashed(ax, xs, [100 * sum(1 for r in res if r.get("last_x") is not None and r["last_x"] >= x) / len(res)
                          for x in xs], "#888888", "Every NetworkMessage fits in one frame (MTU)")
     ax.set_ylim(0, 104)
-    if split:
-        fwd, inv = _split_scale(a, b, log_width=0.2 * a, tail_factor=0.65 * a / (x_end - b))
-        ax.set_xscale("function", functions=(fwd, inv))
-        ax.set_xlim(0, x_end)
-        major = [x for x in range(0, int(a) + 1, 10)] + list(range(int(b), int(x_end) + 1, 50))
-        minor = list(range(0, int(a) + 1, 5)) + list(range(int(b), int(x_end) + 1, 10))
-        ax.xaxis.set_major_locator(FixedLocator(major))
-        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
-        ax.xaxis.set_minor_locator(FixedLocator(minor))
-        ax.xaxis.set_minor_formatter(NullFormatter())
-        from matplotlib.ticker import MultipleLocator
-        ax.yaxis.set_major_locator(MultipleLocator(20))
-        ax.yaxis.set_minor_locator(MultipleLocator(5))
-        ax.grid(True, which="both", axis="both", color="#dddddd", linewidth=0.5)
-        ax.set_axisbelow(True)
-        ax.tick_params(which="minor", length=0)
-        ax.axvspan(a, b, color="#000000", alpha=0.05, linewidth=0)
-        ax.text(math.sqrt(a * b), 52, "scaled", ha="center", va="center", fontsize=6, color="#666666")
-        for t in ax.get_xticklabels():
-            t.set_fontsize(6.5)
-    else:
-        ax.set_xlim(0, x_end + 1)
-        _mesh(ax, 5, 5, x_major=10, y_major=20)
+    ax.set_xlim(0, x_end)
+    _mesh(ax, 5, 5, x_major=10, y_major=20)
     ax.set_xlabel(XLABEL[sp["mode"]])
-    ax.set_ylabel("Success rate (%)")
-    ax.legend(loc="upper left", bbox_to_anchor=(-0.02, -0.22), ncols=1, handlelength=2.6, labelspacing=0.3)
+    ax.set_ylabel("Schedulability ratio (%)")
+    ax.legend(loc="upper right", handlelength=2.6, frameon=True, facecolor="white", edgecolor="none",
+              framealpha=1)
     return ps.save(fig, path)
 
 
