@@ -15,7 +15,7 @@ SLOT = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]
 PARTS = [("part_publisher", "Publisher R$^p$"),
          ("part_network", "Network (to earliest arrival)"),
          ("part_jitter", "Network jitter J'"),
-         ("part_subscriber", "Subscriber (after arrival)")]
+         ("part_subscriber", "Subscriber (R^s)")]
 CLASS_COLOR = {"AVB": SLOT[0], "ST": SLOT[1]}
 
 

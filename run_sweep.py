@@ -157,7 +157,7 @@ def collect(sp: dict, runs: list[dict], out: str, statuses: dict) -> tuple[str, 
             if e["R"] is not None:
                 row.update(R_over_T=_f(e["R"] / float(T[e["writer_group_id"]])),
                            part_publisher=_f(e["R_p"]), part_network=_f(e["R_max"] - J),
-                           part_jitter=_f(J), part_subscriber=_f(e["R_s"] - J))
+                           part_jitter=_f(J), part_subscriber=_f(e["R_s"]))
             wg_rows.append(row)
         ok = all((e["pub_status"], e["sub_status"]) == ("ok", "ok") and e["net_status"] in ("", "ok")
                  for e in e2e)

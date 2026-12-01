@@ -25,7 +25,7 @@ LINK_CLASSES = [("ST", "ST"), ("AVB_A", "AVB class A"), ("AVB_B", "AVB class B")
 def parts(e: dict) -> dict:
     J = e.get("J") or 0
     return {"part_publisher": e["R_p"], "part_network": e["R_max"] - J,
-            "part_jitter": J, "part_subscriber": e["R_s"] - J}
+            "part_jitter": J, "part_subscriber": e["R_s"]}
 
 
 def table(res: dict, folder: str) -> str:

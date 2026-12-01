@@ -12,7 +12,7 @@ and WCETs from YOUR model: the `wcet:` section of your scenario (wcet_model in t
 read at the midpoints of its ranges. The minimum and maximum of the ranges give a range
 for our bound (the network results are reused: they do not depend on the WCETs).
 
-Our bound, split as in the analysis: R = R^p + R^max + (R^s - J'), here W + R^N + W'
+Our bound, split as in the analysis: R = R^p + R^max + R^s, here W + R^N + (W' + J')
 (no contention), with W and W' from your WCET model.
 Their bound: PublishCallback + network + SubscribeCallback, where the network part has no
 bound in the papers ("HW-dependent") and is filled with their measured value.
@@ -152,7 +152,7 @@ def collect(sp: dict, out: str) -> list[dict]:
             e, pw, sw = e2e[0], pub[1][0], sub[1][0]
             tag = "" if pick == "mid" else f"_{pick}"
             row.update({f"ours_W{tag}": float(pw.W), f"ours_Ws{tag}": float(sw.W), f"ours_pub{tag}": float(e.R_p),
-                        f"ours_net{tag}": float(e.R_max), f"ours_sub{tag}": float(e.R_s - e.J),
+                        f"ours_net{tag}": float(e.R_max), f"ours_sub{tag}": float(e.R_s),
                         f"ours_e2e{tag}": float(e.R)})
             if pick == "mid":
                 row.update(R_min=float(n.get("R_min")), J=float(e.J), R_s=float(e.R_s))
@@ -190,22 +190,7 @@ SOURCES = [("bound", "Upper bound\n(Denzler et al.)", "////"), ("ours", "Our bou
 
 
 def _paper_style():
-    plt.rcParams.update({
-        "font.family": "serif",
-        "font.serif": ["Times New Roman", "Liberation Serif", "TeX Gyre Termes", "Times", "DejaVu Serif"],
-        "mathtext.fontset": "stix",
-        "font.size": 8, "axes.labelsize": 8, "xtick.labelsize": 7.5, "ytick.labelsize": 7.5,
-        "legend.fontsize": 7.5,
-        "text.color": "#000000", "axes.labelcolor": "#000000", "xtick.color": "#000000",
-        "ytick.color": "#000000", "axes.edgecolor": "#000000", "axes.linewidth": 0.6,
-        "axes.spines.top": False, "axes.spines.right": False,
-        "axes.grid": True, "axes.grid.axis": "y", "grid.color": "#dddddd", "grid.linewidth": 0.5,
-        "axes.axisbelow": True,
-        "xtick.direction": "in", "ytick.direction": "in",
-        "hatch.color": "#ffffff", "hatch.linewidth": 0.5,
-        "legend.frameon": False, "pdf.fonttype": 42, "ps.fonttype": 42,
-        "savefig.bbox": "tight", "savefig.pad_inches": 0.02,
-    })
+    ps.paper()
 
 
 def _break_marks(top, low, ratio, d=0.012):
@@ -276,7 +261,7 @@ def combined(rows: list[dict], path: str) -> str:
     pad = 0.02 * lo_top
     top.text(w / 2 + 0.06, tot["bound"], f"Total: {tot['bound']:.2f}\n" + _parts_text(r, "bound"),
              fontsize=6.5, va="center", ha="left", linespacing=1.15)
-    low.text(xm, tot["measured"] + pad, f"Total: {tot['measured']:.2f}\n" + _parts_text(r, "measured"),
+    low.text(xm, tot["measured"] + pad, f"Sum of parts: {tot['measured']:.2f}\n" + _parts_text(r, "measured"),
              fontsize=6.5, va="bottom", ha="center", linespacing=1.15)
     low.text(xm - w / 2 - 0.06, r["measured_e2e"], f"{r['measured_e2e']:.2f} ", fontsize=6.5,
              va="center", ha="right")
@@ -329,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
     _paper_style()
     figs = [combined(rows, os.path.join(out, "denzler.pdf"))]
 
-    ours_head = "our bound (R^p + R^N + W')"
+    ours_head = "our bound (R^p + R^N + R^s)"
     print(f"\n  {'case':>14} {'bits':>5} {'frame':>5}   {'their bound (P + N + S)':>30}   "
           f"{ours_head:>30}   {'measured (P + N + S | e2e)':>34}")
     for r in rows:

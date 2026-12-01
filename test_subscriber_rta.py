@@ -33,8 +33,8 @@ def test_jitter_demo_by_hand():
     assert (rows[1].J, rows[1].B, rows[1].omega, rows[1].R) == (10, 6, [6], 20)
     assert (rows[2].J, rows[2].B, rows[2].omega, rows[2].R) == (0, 6, [14], 17)
     assert (rows[3].J, rows[3].B, rows[3].omega, rows[3].R) == (0, 0, [7], 13)
-    # R = R^p + R^max + R^s - J': WG 1 2 + 13 + 20 - 10 = 25; WG 2, 3 (ST, J' = 0) unchanged
-    assert {e.writer_group_id: e.R for e in e2e} == {1: 25, 2: 24, 3: 24}
+    # R = R^p + R^max + R^s: WG 1 2 + 13 + 20 = 35; WG 2, 3 (ST, J' = 0) unchanged
+    assert {e.writer_group_id: e.R for e in e2e} == {1: 35, 2: 24, 3: 24}
 
 
 def test_jitter_adds_second_interfering_nm():

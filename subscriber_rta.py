@@ -18,12 +18,13 @@ Jitter J = R^max_g - R^min_g of the NM received (0 for ST).
 Schedulable iff R^s <= T'.
 
 End-to-end delay:
-    R_{i,j} = R^p_{i,j} + R^max_g + R^s_{k,m} - J'_{k,m}
-R^s is measured from the earliest possible arrival and so contains J'; R^max is
-the latest arrival (= R^min + J'). Subtracting J' once counts the jitter once:
-    AVB, or ST with R^max from the YAML:   R = R^p + R^min + R^s
+    R_{i,j} = R^p_{i,j} + R^max_g + R^s_{k,m}
+R^s is measured from the earliest possible arrival and contains J'; R^max is the
+latest arrival (= R^min + J'). J' is not subtracted, so R adds the jitter on top of
+the latest arrival (a safe, more pessimistic bound):
+    AVB, or ST with R^max from the YAML:   R = R^p + R^max + R^s
     ST with the schedule (run_all.py):     R^max = A_max - R^p, J' = A_max - A_min,
-                                           so R = A_min + R^s
+                                           so R = A_max + R^s
         (A_max/A_min = latest/earliest arrival relative to the period start; valid
         if R^p <= the first gate opening, otherwise net_status = "st_not_ready")
 
@@ -168,14 +169,14 @@ def analyse_e2e(system: System, pub_results: dict[int, list[WGResult]],
             J = msg.J
             if msg.hard_real_time and msg.from_schedule:
                 # A_max is measured from the period start: written as R^max = A_max - R^p
-                # so that R = R^p + R^max + R^s - J = A_min + R^s.
+                # so that R = R^p + R^max + R^s = A_max + R^s.
                 R_net = None if pr.R is None else msg.st_arrival_max - pr.R
                 net = "ok" if pr.R is None or pr.R <= msg.st_start_min else "st_not_ready"
             else:
                 R_net = msg.R_max
                 net = ("" if msg.network_deadline is None else
                        "ok" if msg.R_max <= msg.network_deadline else "deadline_miss")
-            R = pr.R + R_net + s.R - J if known else None
+            R = pr.R + R_net + s.R if known else None            # R = R^p + R^max + R^s
             out.append(E2EResult(writer_group_id=s.writer_group_id, p=s.p, k=s.k, m=s.m,
                                  traffic_class=msg.traffic_class, R_p=pr.R, R_max=R_net,
                                  R_s=s.R, R=R, pub_status=pr.status, sub_status=s.status,
