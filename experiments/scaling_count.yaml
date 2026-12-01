@@ -26,6 +26,9 @@ step: 1
 max_wgs: 1000                       # last step; publisher utilization reaches 1 late (only
                                     # utilizations are computed after the first deadline miss)
 
+# Subscriber queue: analyse the same systems with a priority-based and a FIFO-based queue of
+# received messages (R^s and R per policy; the network results are shared).
+subscriber_policies: [priority, fifo]
+
 max_cpu_utilization: 1.0
 deadline_factor: 1                  # end-to-end deadline D = deadline_factor * T
-x_scale: log                        # plots: log x-axis (the publisher limit lies far from the others)

@@ -18,12 +18,17 @@ Two modes (`mode:` in the spec):
 
 At every step: the utilization of every publisher and subscriber (sum W/T), the publisher
 response times, and, through run_all.py and the exes, R^N, R^s and the end-to-end R of every
-transaction. Three limits are tracked per seed, each at the first step it is crossed:
+transaction. `subscriber_policies: [priority, fifo]` in the spec analyses the subscribers with
+both queue policies on the same systems (R^s and R per policy, columns with suffix _fifo; the
+network results are shared); the default is the priority queue only.
+Three limits are tracked per seed (the deadline once per policy), each at the first step it
+is crossed:
     pub_util   a publisher with sum W/T >= max_cpu_utilization
     sub_util   a subscriber with sum W'/T >= max_cpu_utilization
     deadline   a transaction misses its deadline: R^p > T, the AVB analysis reports a miss,
                J' > T, R^s > T, or the end-to-end R > deadline_factor * T
-After the first deadline miss the exes are no longer run (no later step can be schedulable);
+After the first deadline miss (of every policy) the exes are no longer run (no later step can
+be schedulable);
 only the utilizations are computed, until both utilization limits are crossed or the last
 step is reached. The response times of every transaction are kept for every step up to and
 including the first deadline miss. All WGs are AVB; no ST, no best-effort traffic.
@@ -35,11 +40,11 @@ Writes into results/<name>/:
     <name>_steps.csv             one row per seed and step: max utilizations, response times
     <name>_wgs.csv               one row per seed, step and transaction: W, W', R^p, R^N, J', R^s, R
     <name>_nodes.csv             one row per seed, step and node: utilization
-    <name>_survival.pdf          share of systems that pass each check, against x
-    <name>_growth.pdf            busiest publisher / subscriber utilization and the average
-                                 response time per transaction against x (median, 25-75 %)
-    <name>_limits.pdf            utilization of the busiest publisher and subscriber at the last
-                                 step where every check passes (all seeds)
+    <name>_survival.pdf          success rate: share of systems that pass each check, against x
+    <name>_utilization.pdf       utilization (%) of the busiest publisher and subscriber
+    <name>_response.pdf          R^p, R^N and R^s averaged over the transactions of each system
+    <name>_e2e.pdf               end-to-end R averaged over the transactions of each system
+    <name>_limits.pdf            (data mode) utilizations at the last step where every check passes
     <name>_size.pdf              (data mode) the limit against the number of WGs in the system
 """
 from __future__ import annotations
@@ -72,11 +77,31 @@ from run_sweep import seed_list
 from subscriber_rta import analyse_all
 from system import ConfigError, _parse_system
 
-LIMITS = ("pub_util", "sub_util", "deadline")
+LIMITS = ("pub_util", "sub_util", "deadline")          # with the priority queue
+SUF = {"priority": "", "fifo": "_fifo"}                 # column suffix per subscriber queue policy
+QUEUE_NAME = {"priority": "priority queue", "fifo": "FIFO queue"}
 LIMIT_NAME = {"pub_util": "Every publisher: utilization < 1",
               "sub_util": "Every subscriber: utilization < 1",
               "deadline": "Every transaction: deadline met ($R^p$, $R^s$, $R \\leq T$)",
               "all": "All three checks"}
+
+
+def policies(sp: dict) -> list[str]:
+    """Subscriber queue policies analysed (`subscriber_policies` in the spec; default: priority)."""
+    ps_ = list(sp.get("subscriber_policies") or ["priority"])
+    bad = [p for p in ps_ if p not in SUF]
+    if bad:
+        raise SystemExit(f"subscriber_policies: unknown {bad}; use priority and/or fifo")
+    return ps_
+
+
+def policy_keys(p: str) -> tuple[str, str, str]:
+    """The three limits of a system whose subscribers use queue policy p."""
+    return ("pub_util", "sub_util", "deadline" + SUF[p])
+
+
+def limit_keys(sp: dict) -> tuple[str, ...]:
+    return ("pub_util", "sub_util") + tuple("deadline" + SUF[p] for p in policies(sp))
 V_CAP = 2000          # longest list of variable types drawn per WG (data mode)
 
 
@@ -214,53 +239,60 @@ def _f(x, nd=3):
     return None if x is None else round(float(x), nd)
 
 
-def evaluate(sp: dict, d: dict, system, folder: str | None):
-    """Analysis of one step. With `folder` (network results there): everything; without:
-    the publishers only. Returns (wg rows, deadline reasons)."""
+def evaluate(sp: dict, d: dict, system, folder: str | None, alive: list[str]):
+    """Analysis of one step. With `folder` (network results there): everything, once per
+    subscriber queue policy in `alive`; without: the publishers only.
+    Returns (wg rows, {policy: deadline reasons})."""
     lim_d = Fraction(str(sp.get("deadline_factor", 1)))
     T = {w.writer_group_id: w.T for p in system.publishers for w in p.wgs}
     Ws = {t.writer_group_id: t.W for s in system.subscribers for t in s.transactions}
     sub_of = {t.writer_group_id: s.node for s in system.subscribers for t in s.transactions}
     pub_of = {w.writer_group_id: p.node for p in system.publishers for w in p.wgs}
-    rows, reasons = {}, set()
-    if folder is None:
-        pub = analyse_system(system)
-        for rs in pub.values():
-            for r in rs:
-                rows[r.writer_group_id] = {"Rp": r.R, "pub_status": r.status}
-                if r.status != "ok":
-                    reasons.add("publisher")
-    else:
+    rows = {g: {} for g in T}
+    reasons = {p: set() for p in alive}
+    pub = analyse_system(system)
+    for rs in pub.values():
+        for r in rs:
+            rows[r.writer_group_id].update(Rp=r.R, pub_status=r.status)
+            if r.status != "ok":
+                for p in alive:
+                    reasons[p].add("publisher")
+    if folder is not None:
         try:
             network = apply_network_results(system, folder, None,
                                             os.path.join(folder, "final_new_results.txt")).network
         except (ConfigError, ValueError) as e:
-            reasons.add("network (J' > T)" if "jitter" in str(e) else "network")
-            return evaluate(sp, d, system, None)[0], reasons
-        pub, sub, e2e = analyse_all(replace(system, network=network))
-        for rs in pub.values():
-            for r in rs:
-                if r.status != "ok":
-                    reasons.add("publisher")
-        for e in e2e:
-            rows[e.writer_group_id] = {"Rp": e.R_p, "RN": e.R_max, "J": e.J, "Rs": e.R_s, "R": e.R,
-                                       "pub_status": e.pub_status, "net_status": e.net_status,
-                                       "sub_status": e.sub_status}
-            if e.net_status == "deadline_miss":
-                reasons.add("network")
-            if e.sub_status != "ok":
-                reasons.add("subscriber")
-            if e.R is not None and e.R > lim_d * T[e.writer_group_id]:
-                reasons.add("end-to-end")
+            for p in alive:
+                reasons[p].add("network (J' > T)" if "jitter" in str(e) else "network")
+            network = None
+        if network is not None:
+            for pol in alive:
+                sf = SUF[pol]
+                _, _, e2e = analyse_all(replace(system, network=network), pol)
+                for e in e2e:
+                    rows[e.writer_group_id].update({"RN": e.R_max, "J": e.J, "net_status": e.net_status,
+                                                    "Rs" + sf: e.R_s, "R" + sf: e.R,
+                                                    "sub_status" + sf: e.sub_status})
+                    if e.net_status == "deadline_miss":
+                        reasons[pol].add("network")
+                    if e.sub_status != "ok":
+                        reasons[pol].add("subscriber")
+                    if e.R is not None and e.R > lim_d * T[e.writer_group_id]:
+                        reasons[pol].add("end-to-end")
     out = []
     for g in sorted(T):
-        r = rows.get(g, {})
+        r = rows[g]
         _, wg = system.writer_groups()[g]
-        out.append({"wg": g, "publisher": pub_of[g], "subscriber": sub_of.get(g), "T": _f(T[g]),
-                    "W": _f(wg.W), "Ws": _f(Ws.get(g)), "Rp": _f(r.get("Rp")), "RN": _f(r.get("RN")),
-                    "J": _f(r.get("J")), "Rs": _f(r.get("Rs")), "R": _f(r.get("R")),
-                    "pub_status": r.get("pub_status", ""), "net_status": r.get("net_status", ""),
-                    "sub_status": r.get("sub_status", "")})
+        row = {"wg": g, "publisher": pub_of[g], "subscriber": sub_of.get(g), "T": _f(T[g]),
+               "W": _f(wg.W), "Ws": _f(Ws.get(g)), "Rp": _f(r.get("Rp")), "RN": _f(r.get("RN")),
+               "J": _f(r.get("J"))}
+        for pol in policies(sp):
+            sf = SUF[pol]
+            row["Rs" + sf], row["R" + sf] = _f(r.get("Rs" + sf)), _f(r.get("R" + sf))
+        row.update(pub_status=r.get("pub_status", ""), net_status=r.get("net_status", ""))
+        for pol in policies(sp):
+            row["sub_status" + SUF[pol]] = r.get("sub_status" + SUF[pol], "")
+        out.append(row)
     return out, reasons
 
 
@@ -315,8 +347,10 @@ def run_seed(sp: dict, seed: int, out: str, args) -> dict:
         if sp["mode"] == "count" or (max(pu.values()) < lim and max(su.values()) < lim):
             dr = cand
             break
+    pols, keys = policies(sp), limit_keys(sp)
     res = {"seed": seed, "attempts": attempts, "steps": [], "wgs": [], "nodes": [],
-           "limits": {k: None for k in LIMITS}, "deadline_reason": "", "stop": ""}
+           "policies": pols, "limits": {k: None for k in keys},
+           **{"deadline_reason" + SUF[p]: "" for p in pols}, "stop": ""}
     if dr is None:
         res["stop"] = "no valid start"
         return res
@@ -324,11 +358,12 @@ def run_seed(sp: dict, seed: int, out: str, args) -> dict:
     res["wgs_per_publisher"] = (" ".join(str(sum(w["p"] == p for w in dr["wgs"]))
                                          for p in range(1, len(dr["topo"].pub_nodes) + 1))
                                 if sp["mode"] == "data" else "")
-    net_on = True
     for i, x in enumerate(xs):
+        alive = [p for p in pols if res["limits"]["deadline" + SUF[p]] is None]
+        net_on = bool(alive)          # the exes run until every policy has missed a deadline
         try:
             d = system_dict(sp, dr, x)
-            if not net_on:                    # after the first deadline miss: utilizations only
+            if not net_on:                    # after the last first deadline miss: utilizations only
                 pu, su = dict_utilizations(d)
                 up, us = max(pu.values()), max(su.values())
                 for key, u in (("pub_util", up), ("sub_util", us)):
@@ -340,7 +375,7 @@ def run_seed(sp: dict, seed: int, out: str, args) -> dict:
                                      "pub_util_ok": int(up < lim), "sub_util_ok": int(us < lim)})
                 res["nodes"] += [{"seed": seed, "x": x, "kind": kind, "node": node, "U": _f(u, 4)}
                                  for kind, uu in (("publisher", pu), ("subscriber", su)) for node, u in uu.items()]
-                if all(res["limits"][k] is not None for k in LIMITS):
+                if all(res["limits"][k] is not None for k in keys):
                     res["stop"] = "all limits crossed"
                     break
                 continue
@@ -364,14 +399,15 @@ def run_seed(sp: dict, seed: int, out: str, args) -> dict:
             if folder is None:
                 res["stop"] = f"network tools failed (logs/run_{exp_id}.log)"
                 break
-        rows, reasons = evaluate(sp, d, system, folder)
+        rows, reasons = evaluate(sp, d, system, folder, alive)
         if folder and not args.keep:
             shutil.rmtree(folder, ignore_errors=True)
             with contextlib.suppress(OSError):
                 os.remove(os.path.join(out, "systems", f"exp{exp_id}.yaml"))
-        if reasons and res["limits"]["deadline"] is None:
-            res["limits"]["deadline"] = x
-            res["deadline_reason"] = ", ".join(sorted(reasons))
+        for p in alive:
+            if reasons[p]:
+                res["limits"]["deadline" + SUF[p]] = x
+                res["deadline_reason" + SUF[p]] = ", ".join(sorted(reasons[p]))
         lu = max((l["utilization"] for l in link_report.link_utilization(system)), default=0)
 
         def stat(key, fn):
@@ -382,23 +418,32 @@ def run_seed(sp: dict, seed: int, out: str, args) -> dict:
             vals = [r[key] / r["T"] for r in rows if r[key] is not None]
             return _f(max(vals), 4) if vals else None
 
-        res["steps"].append({
-            "seed": seed, "x": x, "n_wgs": len(rows), "network": int(folder is not None),
-            "U_pub_max": _f(up, 4), "U_sub_max": _f(us, 4), "link_util_max": _f(lu, 4),
-            **{f"{k}_mean": stat(k, statistics.fmean) for k in ("Rp", "RN", "Rs", "R")},
-            **{f"{k}_max": stat(k, max) for k in ("Rp", "RN", "Rs", "R")},
-            **{f"{k}_T_max": ratio(k) for k in ("Rp", "Rs", "R")},
-            "pub_util_ok": int(up < lim), "sub_util_ok": int(us < lim),
-            "deadline_ok": int(not reasons) if folder is not None else None,
-            "deadline_reason": ", ".join(sorted(reasons))})
+        row = {"seed": seed, "x": x, "n_wgs": len(rows), "network": int(folder is not None),
+               "U_pub_max": _f(up, 4), "U_sub_max": _f(us, 4), "link_util_max": _f(lu, 4),
+               **{f"{k}_mean": stat(k, statistics.fmean) for k in ("Rp", "RN")},
+               **{f"{k}_max": stat(k, max) for k in ("Rp", "RN")},
+               "Rp_T_max": ratio("Rp"),
+               "pub_util_ok": int(up < lim), "sub_util_ok": int(us < lim)}
+        for p in pols:                     # per policy, only while it has not missed before
+            sf, on = SUF[p], p in alive and folder is not None
+            row.update({f"Rs{sf}_mean": stat("Rs" + sf, statistics.fmean) if on else None,
+                        f"R{sf}_mean": stat("R" + sf, statistics.fmean) if on else None,
+                        f"Rs{sf}_max": stat("Rs" + sf, max) if on else None,
+                        f"R{sf}_max": stat("R" + sf, max) if on else None,
+                        f"Rs{sf}_T_max": ratio("Rs" + sf) if on else None,
+                        f"R{sf}_T_max": ratio("R" + sf) if on else None,
+                        f"deadline_ok{sf}": int(not reasons[p]) if on else None,
+                        f"deadline_reason{sf}": ", ".join(sorted(reasons[p])) if on else ""})
+            if not on:
+                for r in rows:
+                    r["Rs" + sf] = r["R" + sf] = None
+        res["steps"].append(row)
         res["wgs"] += [{"seed": seed, "x": x, **r} for r in rows]
         res["nodes"] += [{"seed": seed, "x": x, "kind": "publisher", "node": p.node, "U": _f(pu[p.p], 4)}
                          for p in system.publishers]
         res["nodes"] += [{"seed": seed, "x": x, "kind": "subscriber", "node": sb.node, "U": _f(su[sb.k], 4)}
                          for sb in system.subscribers]
-        if reasons:
-            net_on = False
-        if all(res["limits"][k] is not None for k in LIMITS):
+        if all(res["limits"][k] is not None for k in keys):
             res["stop"] = "all limits crossed"
             break
     else:
@@ -427,18 +472,28 @@ def read_seeds(out: str) -> list[dict]:
     return res
 
 
-def first_limit(r: dict) -> str:
-    lims = {k: v for k, v in r["limits"].items() if v is not None}
+def _pols(r: dict) -> list[str]:
+    return r.get("policies") or ["priority"]
+
+
+def first_break(r: dict, p: str = "priority"):
+    lims = [r["limits"].get(k) for k in policy_keys(p)]
+    lims = [v for v in lims if v is not None]
+    return min(lims) if lims else None
+
+
+def first_limit(r: dict, p: str = "priority") -> str:
+    """Which limit a system whose subscribers use queue policy p reaches first."""
+    lims = {k: r["limits"].get(k) for k in policy_keys(p) if r["limits"].get(k) is not None}
     if not lims:
         return "none"
     m = min(lims.values())
-    return " + ".join(k for k in LIMITS if lims.get(k) == m)
+    return " + ".join(k.replace(SUF[p], "") if SUF[p] else k for k in policy_keys(p) if lims.get(k) == m)
 
 
-def last_ok(r: dict) -> dict | None:
-    """The step before the first limit (every limit met), or None."""
-    lims = [v for v in r["limits"].values() if v is not None]
-    brk = min(lims) if lims else None
+def last_ok(r: dict, p: str = "priority") -> dict | None:
+    """The last step before the first limit of policy p (every limit met), or None."""
+    brk = first_break(r, p)
     ok = [s for s in r["steps"] if brk is None or s["x"] < brk]
     return ok[-1] if ok else None
 
@@ -446,18 +501,20 @@ def last_ok(r: dict) -> dict | None:
 def limit_rows(sp: dict, res: list[dict]) -> list[dict]:
     rows = []
     for r in res:
-        lims = [v for v in r["limits"].values() if v is not None]
-        brk = min(lims) if lims else None
-        ok = last_ok(r)
-        rows.append({"seed": r["seed"], "attempts": r["attempts"], "n_wgs": r.get("n_wgs"),
-                     "wgs_per_publisher": r.get("wgs_per_publisher", ""),
-                     "last_all_ok": ok["x"] if ok else None,
-                     "U_pub_last_ok": ok["U_pub_max"] if ok else None,
-                     "U_sub_last_ok": ok["U_sub_max"] if ok else None,
-                     "R_T_last_ok": ok.get("R_T_max") if ok else None,
-                     "first_break": brk, "first_limit": first_limit(r),
-                     **{f"break_{k}": r["limits"][k] for k in LIMITS},
-                     "deadline_reason": r["deadline_reason"], "last_x": r.get("last_x"), "stop": r["stop"]})
+        row = {"seed": r["seed"], "attempts": r["attempts"], "n_wgs": r.get("n_wgs"),
+               "wgs_per_publisher": r.get("wgs_per_publisher", "")}
+        for p in _pols(r):
+            sf, ok = SUF[p], last_ok(r, p)
+            row.update({f"last_all_ok{sf}": ok["x"] if ok else None,
+                        f"U_pub_last_ok{sf}": ok["U_pub_max"] if ok else None,
+                        f"U_sub_last_ok{sf}": ok["U_sub_max"] if ok else None,
+                        f"R_T_last_ok{sf}": ok.get(f"R{sf}_T_max") if ok else None,
+                        f"first_break{sf}": first_break(r, p), f"first_limit{sf}": first_limit(r, p)})
+        row.update({f"break_{k}": v for k, v in r["limits"].items()})
+        for p in _pols(r):
+            row["deadline_reason" + SUF[p]] = r.get("deadline_reason" + SUF[p], "")
+        row.update(last_x=r.get("last_x"), stop=r["stop"])
+        rows.append(row)
     return rows
 
 
@@ -485,92 +542,293 @@ def _xscale(sp: dict, ax) -> None:
         ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
         ax.xaxis.set_minor_formatter(NullFormatter())
 COLOR = {"pub_util": ps.SLOT[0], "sub_util": ps.SLOT[1], "deadline": ps.SLOT[2], "all": "#000000"}
+DASH = {"priority": (0, (4, 2)), "fifo": (0, (1.5, 1.5))}   # all lines dashed; FIFO shorter dashes
+MARK = {"priority": "x", "fifo": "+"}                         # thin line markers, one point per x
+MS = 2.3
+MEW = 0.4                                                      # marker line width
 
 
-def _ok_at(r: dict, crit: str, x: int):
-    """True / False / None (not known: the seed stopped before x)."""
-    lims = [r["limits"][k] for k in (LIMITS if crit == "all" else (crit,))]
+def _x_end(res: list[dict]):
+    """Last x to show: where every system has crossed the subscriber utilization limit
+    (or the last step analysed)."""
+    subs = [r["limits"].get("sub_util") for r in res]
+    if subs and all(v is not None for v in subs):
+        return max(subs)
+    return max((r.get("last_x") or 0) for r in res)
+
+
+def _series(res, key, min_share=0.25, scale=1.0, x_max=None):
+    """x, median, 25 % and 75 % of `key` over the systems, where enough systems have a value."""
+    xs = sorted({s["x"] for r in res for s in r["steps"]})
+    out = ([], [], [], [])
+    for x in xs:
+        if x_max is not None and x > x_max:
+            break
+        vals = [s[key] * scale for r in res for s in r["steps"] if s["x"] == x and s.get(key) is not None]
+        if len(vals) >= max(1, int(min_share * len(res))):
+            q = statistics.quantiles(vals, n=4) if len(vals) > 1 else [vals[0]] * 3
+            for lst, v in zip(out, (x, statistics.median(vals), q[0], q[2])):
+                lst.append(v)
+    return out
+
+
+def _dashed(ax, xx, yy, color, label, p="priority", lo=None, hi=None, mark_at=None):
+    """Dashed line with one marker per point, or only at the x values in `mark_at`."""
+    if lo is not None:
+        ax.fill_between(xx, lo, hi, color=color, alpha=0.12, linewidth=0)
+    every = None if mark_at is None else [i for i, x in enumerate(xx) if x in mark_at]
+    ax.plot(xx, yy, color=color, linewidth=1.0, linestyle=DASH[p], marker=MARK[p], markersize=MS,
+            markeredgewidth=MEW,markeredgecolor="#949494" , markevery=every, label=label)
+
+
+def _mesh(ax, dx, dy, x_major=None, y_major=None):
+    """Light grid lines every dx on x and every dy on y (minor ticks without marks); optional
+    spacing of the labelled major ticks."""
+    from matplotlib.ticker import MultipleLocator
+    if x_major:
+        ax.xaxis.set_major_locator(MultipleLocator(x_major))
+    if y_major:
+        ax.yaxis.set_major_locator(MultipleLocator(y_major))
+    ax.xaxis.set_minor_locator(MultipleLocator(dx))
+    ax.yaxis.set_minor_locator(MultipleLocator(dy))
+    ax.grid(True, which="both", axis="both", color="#dddddd", linewidth=0.5)
+    ax.set_axisbelow(True)
+    ax.tick_params(which="minor", length=0)
+
+
+def _ok_at(r: dict, crit: str, x: int, p: str = "priority"):
+    """True / False / None (not known: the seed stopped before x). crit: pub_util, sub_util,
+    deadline (of policy p) or all (the three limits of policy p)."""
+    keys = policy_keys(p) if crit == "all" else (("deadline" + SUF[p]) if crit == "deadline" else crit,)
+    lims = [r["limits"].get(k) for k in keys]
     if any(v is not None and x >= v for v in lims):
         return False
     return True if r.get("last_x") is not None and x <= r["last_x"] else None
 
 
+def _split_scale(a: float, b: float, log_width: float, tail_factor: float):
+    """x axis that is linear on [0, a], logarithmic on [a, b] (drawn `log_width` units wide)
+    and linear again above b, compressed by `tail_factor`."""
+    import numpy as np
+    k = log_width / np.log(b / a)
+
+    def fwd(x):
+        x = np.asarray(x, dtype=float)
+        xl = np.clip(x, a, b)
+        return np.where(x <= a, x, np.where(x <= b, a + k * np.log(xl / a), a + log_width + (x - b) * tail_factor))
+
+    def inv(y):
+        y = np.asarray(y, dtype=float)
+        yl = np.clip(y, a, a + log_width)
+        return np.where(y <= a, y, np.where(y <= a + log_width, a * np.exp((yl - a) / k),
+                                            b + (y - a - log_width) / tail_factor))
+    return fwd, inv
+
+
 def survival(sp: dict, res: list[dict], path: str) -> str:
-    """Share of the systems that pass each check, against x. The 'all three' curve is drawn
-    only where it differs from the deadline curve."""
-    xs = sorted({s["x"] for r in res for s in r["steps"]})
+    """Success rate: share of the systems that pass each check, against x; the deadline check
+    once per subscriber queue policy. The x axis is linear up to `survival_linear_to` (70),
+    logarithmic up to just before the first publisher reaches full load, and linear again (compressed)
+    until every publisher has: so the publisher limit is shown as well. All lines dashed."""
+    import math
+    from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter
+    pub = [r["limits"].get("pub_util") for r in res if r["limits"].get("pub_util") is not None]
+    a = float(sp.get("survival_linear_to", 70))
+    split = bool(pub) and sp["mode"] == "count" and min(pub) > a + 50
+    if split:
+        b = float(50 * math.floor((min(pub) - 1) / 50))            # log part ends before the first publisher fails
+        x_end = 10 * math.ceil((max(pub) + 1) / 10)
+    else:
+        x_end = _x_end(res)
+    xs = [x for x in sorted({s["x"] for r in res for s in r["steps"]}) if x <= x_end]
+    pols = policies(sp)
     fig, ax = plt.subplots(figsize=(3.5, 2.5))
-    curves = {}
-    for crit in ("pub_util", "sub_util", "deadline", "all"):
+    if split:
+        log_marks = {100, 150, 200, 250, 300}
+        marks = {x for x in xs if x <= a or (x <= b and x in log_marks) or (x > b and x % 10 == 0)}
+    else:
+        marks = None
+
+    def curve(crit, p="priority"):
         xx, ys = [], []
         for x in xs:
-            known = [v for v in (_ok_at(r, crit, x) for r in res) if v is not None]
+            known = [v for v in (_ok_at(r, crit, x, p) for r in res) if v is not None]
             if len(known) >= max(1, len(res) // 10):
                 xx.append(x)
                 ys.append(100 * sum(known) / len(known))
-        curves[crit] = (xx, ys)
-    for crit in ("pub_util", "sub_util", "deadline", "all"):
-        if crit == "all" and curves["all"] == curves["deadline"]:
-            continue                                      # the deadline check always fails first
-        xx, ys = curves[crit]
-        ax.plot(xx, ys, color=COLOR[crit], linewidth=1.2,
-                linestyle=(0, (4, 2)) if crit == "all" else "-", label=LIMIT_NAME[crit])
+        return xx, ys
+
+    for crit in ("pub_util", "sub_util"):
+        _dashed(ax, *curve(crit), COLOR[crit], LIMIT_NAME[crit], mark_at=marks)
+    for p in pols:
+        name = LIMIT_NAME["deadline"] + (f", {QUEUE_NAME[p]}" if len(pols) > 1 else "")
+        dl, al = curve("deadline", p), curve("all", p)
+        _dashed(ax, *dl, COLOR["deadline"], name, p, mark_at=marks)
+        if al != dl:
+            _dashed(ax, *al, "#000000", LIMIT_NAME["all"] + (f", {QUEUE_NAME[p]}" if len(pols) > 1 else ""), p,
+                    mark_at=marks)
     if sp["mode"] == "data":                              # seeds stop when a WG reaches the MTU
-        ax.plot(xs, [100 * sum(1 for r in res if r.get("last_x") is not None and r["last_x"] >= x) / len(res)
-                     for x in xs], color="#888888", linewidth=1, linestyle=(0, (1, 1.5)),
-                label="Every NetworkMessage fits in one frame (MTU)")
-    brk = [min(v for v in r["limits"].values() if v is not None) for r in res
-           if any(v is not None for v in r["limits"].values())]
-    if brk:
-        med = statistics.median(brk)
-        ax.axvline(med, color="#555555", linewidth=0.6, linestyle=(0, (2, 2)))
-        ax.text(med, 86, f" half of the systems\n fail a check at {med:g}", fontsize=6.5, va="center")
+        _dashed(ax, xs, [100 * sum(1 for r in res if r.get("last_x") is not None and r["last_x"] >= x) / len(res)
+                         for x in xs], "#888888", "Every NetworkMessage fits in one frame (MTU)")
     ax.set_ylim(0, 104)
-    _xscale(sp, ax)
+    if split:
+        fwd, inv = _split_scale(a, b, log_width=0.2 * a, tail_factor=0.65 * a / (x_end - b))
+        ax.set_xscale("function", functions=(fwd, inv))
+        ax.set_xlim(0, x_end)
+        major = [x for x in range(0, int(a) + 1, 10)] + list(range(int(b), int(x_end) + 1, 50))
+        minor = list(range(0, int(a) + 1, 5)) + list(range(int(b), int(x_end) + 1, 10))
+        ax.xaxis.set_major_locator(FixedLocator(major))
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+        ax.xaxis.set_minor_locator(FixedLocator(minor))
+        ax.xaxis.set_minor_formatter(NullFormatter())
+        from matplotlib.ticker import MultipleLocator
+        ax.yaxis.set_major_locator(MultipleLocator(20))
+        ax.yaxis.set_minor_locator(MultipleLocator(5))
+        ax.grid(True, which="both", axis="both", color="#dddddd", linewidth=0.5)
+        ax.set_axisbelow(True)
+        ax.tick_params(which="minor", length=0)
+        ax.axvspan(a, b, color="#000000", alpha=0.05, linewidth=0)
+        ax.text(math.sqrt(a * b), 52, "scaled", ha="center", va="center", fontsize=6, color="#666666")
+        for t in ax.get_xticklabels():
+            t.set_fontsize(6.5)
+    else:
+        ax.set_xlim(0, x_end + 1)
+        _mesh(ax, 5, 5, x_major=10, y_major=20)
     ax.set_xlabel(XLABEL[sp["mode"]])
-    ax.set_ylabel("Systems passing the check (%)")
-    ax.legend(loc="upper left", bbox_to_anchor=(-0.02, -0.22), ncols=1, handlelength=2.2, labelspacing=0.3)
+    ax.set_ylabel("Success rate (%)")
+    ax.legend(loc="upper left", bbox_to_anchor=(-0.02, -0.22), ncols=1, handlelength=2.6, labelspacing=0.3)
     return ps.save(fig, path)
 
 
-def _band(ax, res, key, color, label, min_share=0.25, scale=1.0):
+def _censored_series(res: list[dict], key: str, scale: float = 1.0):
+    """x, median, 25 % and 75 % of `key` over all systems. A system whose run has stopped
+    (it reached 100 % publisher utilization at a smaller x) is counted as above every running
+    system, which is exact for the publisher utilization. A quantile that falls on a stopped
+    system is unknown and returned as NaN, so the line ends there."""
+    import math
     xs = sorted({s["x"] for r in res for s in r["steps"]})
-    xx, med, lo, hi = [], [], [], []
+    by_seed = [{s["x"]: s.get(key) for s in r["steps"]} for r in res]
+    out = ([], [], [], [])
     for x in xs:
-        vals = [s[key] * scale for r in res for s in r["steps"] if s["x"] == x and s.get(key) is not None]
-        if len(vals) >= max(1, int(min_share * len(res))):
-            q = statistics.quantiles(vals, n=4) if len(vals) > 1 else [vals[0]] * 3
-            xx.append(x)
-            med.append(statistics.median(vals))
-            lo.append(q[0])
-            hi.append(q[2])
-    if xx:
-        ax.fill_between(xx, lo, hi, color=color, alpha=0.18, linewidth=0)
-        ax.plot(xx, med, color=color, linewidth=1.2, label=label)
+        vals = [d[x] * scale if d.get(x) is not None else math.inf for d in by_seed]
+        vals.sort()
+        q = []
+        for f in (0.5, 0.25, 0.75):
+            pos = f * (len(vals) - 1)
+            i, w = int(pos), pos - int(pos)
+            hi_v = vals[min(i + 1, len(vals) - 1)]
+            v = vals[i] if w == 0 else (math.inf if math.isinf(hi_v) or math.isinf(vals[i]) else vals[i] * (1 - w) + hi_v * w)
+            q.append(math.nan if math.isinf(v) else v)
+        if all(math.isnan(v) for v in q):
+            break
+        for lst, v in zip(out, (x, *q)):
+            lst.append(v)
+    return out
 
 
-def growth(sp: dict, res: list[dict], path: str) -> str:
-    """(top) utilization of the busiest publisher and subscriber of each system; (bottom) the
-    average response time per transaction of each system, per part of the chain. Both: median
-    over the systems, band = 25-75 %. The worst R/T per system stays in the steps CSV."""
-    fig, (a1, a2) = plt.subplots(2, 1, figsize=(3.5, 4.2), sharex=True,
-                                 gridspec_kw={"hspace": 0.12, "height_ratios": [1, 1.2]})
-    _band(a1, res, "U_pub_max", ps.SLOT[0], "Busiest publisher", min_share=0.1)
-    _band(a1, res, "U_sub_max", ps.SLOT[1], "Busiest subscriber", min_share=0.1)
-    a1.axhline(1, color="#000000", linewidth=0.8)
-    a1.set_ylim(0, 1.6)                                  # beyond: no longer schedulable
-    a1.set_ylabel("Utilization")
-    a1.legend(loc="upper left", fontsize=7)
-    for key, col, name in (("Rp_mean", ps.SLOT[0], "$R^p$"), ("RN_mean", ps.SLOT[3], "$R^N$"),
-                           ("Rs_mean", ps.SLOT[1], "$R^s$"), ("R_mean", "#000000", "$R$ (end-to-end)")):
-        _band(a2, res, key, col, name)
-    a2.set_yscale("log")
-    a2.set_ylabel("Average response time\nper transaction (µs)")
-    a2.set_xlabel(XLABEL[sp["mode"]])
-    _xscale(sp, a2)
-    a2.legend(loc="upper center", bbox_to_anchor=(0.5, -0.25), ncols=4, columnspacing=0.8, handlelength=1.6)
-    for a in (a1, a2):
-        a.grid(axis="x", visible=False)
+def _busiest_per_node(sp: dict, res: list[dict], key: str, n_nodes: int, scale: float = 100.0):
+    """Utilization of the busiest node of each system against the number of transactions per
+    node c: the step x = n_nodes * c, where every node of the kind carries c transactions.
+    Each system is followed until its busiest node reaches 100 % (that point included);
+    afterwards it only counts as >= 100 %, so a quantile that falls there is unknown (NaN)
+    and the line ends at the 100 % line. Returns c, median, 25 %, 75 %."""
+    import math
+    curves = []
+    for r in res:
+        u = {s["x"]: s.get(key) for s in r["steps"]}
+        cur, c = [], 1
+        while n_nodes * c in u and u[n_nodes * c] is not None:
+            cur.append(u[n_nodes * c] * scale)
+            if u[n_nodes * c] >= 1:
+                break
+            c += 1
+        curves.append(cur)
+    out = ([], [], [], [])
+    c = 1
+    while True:
+        vals = sorted(cur[c - 1] if c <= len(cur) else math.inf for cur in curves)
+        q = []
+        for f in (0.5, 0.25, 0.75):
+            pos = f * (len(vals) - 1)
+            i, w = int(pos), pos - int(pos)
+            lo_v, hi_v = vals[i], vals[min(i + 1, len(vals) - 1)]
+            v = lo_v if w == 0 else (math.inf if math.isinf(lo_v) or math.isinf(hi_v) else lo_v * (1 - w) + hi_v * w)
+            q.append(math.nan if math.isinf(v) else v)
+        if all(math.isnan(v) for v in q):
+            break
+        for lst, v in zip(out, (c, *q)):
+            lst.append(v)
+        c += 1
+    return out
+
+
+def utilization_plot(sp: dict, res: list[dict], path: str) -> str:
+    """Utilization (%) of the busiest publisher and the busiest subscriber of each system
+    against the number of transactions per node (median and 25-75 % over the systems); each
+    line ends where it reaches 100 %. The utilization does not depend on the queue policy."""
+    topo = sp.get("topology") or {}
+    n_pub, n_sub = len(topo.get("publishers") or [1]), len(topo.get("subscribers") or [1])
+    fig, ax = plt.subplots(figsize=(3.5, 2.2))
+    x_last = 0
+    for key, n, k, name in (("U_pub_max", n_pub, "pub_util", "Busiest publisher"),
+                            ("U_sub_max", n_sub, "sub_util", "Busiest subscriber")):
+        xx, med, lo, hi = _busiest_per_node(sp, res, key, n)
+        if xx:
+            _dashed(ax, xx, med, COLOR[k], name, lo=lo, hi=hi)
+            x_last = max(x_last, xx[-1])
+    ax.axhline(100, color="#000000", linewidth=0.8)
+    ax.set_xlim(0, x_last + 1)
+    ax.set_ylim(0, 110)
+    _mesh(ax, 2.5, 5, x_major=10, y_major=20)
+    ax.set_xlabel("Transactions per node")
+    ax.set_ylabel("Utilization (%)")
+    ax.legend(loc="lower right", fontsize=6.5, handlelength=2.6, frameon=True,
+              facecolor="white", edgecolor="none", framealpha=1)
+    return ps.save(fig, path)
+
+
+def response_plot(sp: dict, res: list[dict], path: str) -> str:
+    """R^p, R^N and R^s averaged over the transactions of each system (median over the
+    systems and 25-75 %), per queue policy for R^s; up to where data exist."""
+    pols = policies(sp)
+    fig, ax = plt.subplots(figsize=(3.5, 2.6))
+    x_last = 0
+    lines = [("Rp_mean", ps.SLOT[0], "$R^p$", "priority"), ("RN_mean", ps.SLOT[3], "$R^N$", "priority")]
+    for p in pols:
+        tag = f" ({'FIFO' if p == 'fifo' else 'priority'})" if len(pols) > 1 else ""
+        lines.append((f"Rs{SUF[p]}_mean", ps.SLOT[1], "$R^s$" + tag, p))
+    for key, col, name, p in lines:
+        xx, med, lo, hi = _series(res, key)
+        if xx:
+            _dashed(ax, xx, med, col, name, p, lo, hi)
+            x_last = max(x_last, xx[-1])
+    ax.set_xlim(0, x_last + 1)
+    ax.set_ylim(0, 13000)
+    ax.set_xlabel(XLABEL[sp["mode"]])
+    ax.set_ylabel("Response time (µs)")
+    _mesh(ax, 1.25, 500, x_major=5, y_major=2000)
+    ax.legend(loc="upper left", bbox_to_anchor=(0.33, 1.0), fontsize=7, handlelength=2.6, frameon=True, facecolor="white", edgecolor="none", framealpha=1)
+    return ps.save(fig, path)
+
+
+def e2e_plot(sp: dict, res: list[dict], path: str) -> str:
+    """End-to-end R averaged over the transactions of each system (median over the systems
+    and 25-75 %), per queue policy; up to where data exist."""
+    pols = policies(sp)
+    fig, ax = plt.subplots(figsize=(3.5, 2.4))
+    x_last = 0
+    for p in pols:
+        tag = f", {QUEUE_NAME[p]}" if len(pols) > 1 else ""
+        xx, med, lo, hi = _series(res, f"R{SUF[p]}_mean")
+        if xx:
+            _dashed(ax, xx, med, COLOR["deadline"], "$R$ (end-to-end)" + tag, p, lo, hi)
+            x_last = max(x_last, xx[-1])
+    ax.set_xlim(0, x_last + 1)
+    ax.set_ylim(0, 14000)
+    ax.set_xlabel(XLABEL[sp["mode"]])
+    ax.set_ylabel("End-to-end response time (µs)")
+    _mesh(ax, 1.25, 500, x_major=5, y_major=2000)
+    ax.legend(loc="lower right", fontsize=7, handlelength=2.6, frameon=True, facecolor="white", edgecolor="none", framealpha=1)
     return ps.save(fig, path)
 
 
@@ -582,27 +840,36 @@ def _horizontal() -> dict:
 
 def limits_plot(sp: dict, res: list[dict], path: str) -> str:
     """Utilization of the busiest publisher and subscriber of each system at the last step at
-    which every check passes. Where each limit is crossed: the survival plot and the limits CSV."""
-    fig, ax = plt.subplots(figsize=(3.5, 1.5))
-    oks = [o for o in (last_ok(r) for r in res) if o]
-    bp = ax.boxplot([[o["U_pub_max"] for o in oks] or [float("nan")],
-                     [o["U_sub_max"] for o in oks] or [float("nan")]],
-                    widths=0.5, patch_artist=True, showfliers=True, **_horizontal(),
+    which every check passes, once per subscriber queue policy."""
+    pols = policies(sp)
+    data, colors, names, hatches = [], [], [], []
+    for p in pols:
+        oks = [o for o in (last_ok(r, p) for r in res) if o]
+        tag = f", {'FIFO' if p == 'fifo' else 'priority'}" if len(pols) > 1 else ""
+        for key, k, who in (("U_pub_max", "pub_util", "publisher"), ("U_sub_max", "sub_util", "subscriber")):
+            data.append([o[key] for o in oks] or [float("nan")])
+            colors.append(COLOR[k])
+            names.append(f"Busiest\n{who}{tag}" if len(pols) == 1 else f"Busiest {who}\n{tag[2:]} queue")
+            hatches.append("////" if p == "fifo" else None)
+    data, colors, names, hatches = data[::-1], colors[::-1], names[::-1], hatches[::-1]   # first on top
+    fig, ax = plt.subplots(figsize=(3.5, 1.5 if len(pols) == 1 else 2.6))
+    bp = ax.boxplot(data, widths=0.5, patch_artist=True, showfliers=True, **_horizontal(),
                     medianprops={"color": "#000000", "linewidth": 1},
                     flierprops={"marker": ".", "markersize": 3, "markeredgecolor": "#555555"})
-    for patch, k in zip(bp["boxes"], ("pub_util", "sub_util")):
-        patch.set(facecolor=COLOR[k], alpha=0.6, linewidth=0.6)
-    ax.set_yticks([1, 2], ["Busiest\npublisher", "Busiest\nsubscriber"])
+    for patch, c, h in zip(bp["boxes"], colors, hatches):
+        patch.set(facecolor=c, alpha=0.6, linewidth=0.6)
+        if h:
+            patch.set_hatch(h)
+    ax.set_yticks(range(1, len(names) + 1), names)
     ax.set_xlim(0, 1.02)
-    ax.set_xlabel(f"Utilization at the last step where every check passes")
+    ax.set_xlabel(f"Utilization at the last step where every check passes ({len(res)} systems)")
     ax.grid(axis="y", visible=False)
     ax.grid(axis="x", visible=True)
     return ps.save(fig, path)
 
 
 def size_plot(sp: dict, res: list[dict], path: str) -> str | None:
-    pts = [(r.get("n_wgs"), min(v for v in r["limits"].values() if v is not None)) for r in res
-           if r.get("n_wgs") and any(v is not None for v in r["limits"].values())]
+    pts = [(r.get("n_wgs"), first_break(r)) for r in res if r.get("n_wgs") and first_break(r) is not None]
     if not pts:
         return None
     fig, ax = plt.subplots(figsize=(3.5, 2.3))
@@ -626,33 +893,38 @@ def size_plot(sp: dict, res: list[dict], path: str) -> str | None:
 
 def summary(sp: dict, res: list[dict]) -> None:
     unit = "variables per WG" if sp["mode"] == "data" else "transactions"
-    print(f"\n{sp['name']}: {len(res)} seeds, x = {unit}")
-    print(f"  {'limit':>10} {'crossed':>8} {'min':>6} {'p10':>6} {'median':>7} {'p90':>6} {'max':>6}")
-    for k in LIMITS + ("first",):
-        vals = sorted(r["limits"][k] for r in res if r["limits"][k] is not None) if k != "first" else sorted(
-            min(v for v in r["limits"].values() if v is not None) for r in res
-            if any(v is not None for v in r["limits"].values()))
+    pols = policies(sp)
+    print(f"\n{sp['name']}: {len(res)} seeds, x = {unit}; subscriber queue: {', '.join(pols)}")
+    print(f"  {'limit':>16} {'crossed':>8} {'min':>6} {'p10':>6} {'median':>7} {'p90':>6} {'max':>6}")
+    rows = [(k, [r["limits"].get(k) for r in res]) for k in limit_keys(sp)]
+    rows += [("first" + SUF[p], [first_break(r, p) for r in res]) for p in pols]
+    for k, vals in rows:
+        vals = sorted(v for v in vals if v is not None)
         if not vals:
-            print(f"  {k:>10} {0:>8}")
+            print(f"  {k:>16} {0:>8}")
             continue
         q = statistics.quantiles(vals, n=10) if len(vals) > 1 else [vals[0]] * 9
-        print(f"  {k:>10} {len(vals):>8} {vals[0]:>6g} {q[0]:>6.1f} {statistics.median(vals):>7.1f} "
+        print(f"  {k:>16} {len(vals):>8} {vals[0]:>6g} {q[0]:>6.1f} {statistics.median(vals):>7.1f} "
               f"{q[8]:>6.1f} {vals[-1]:>6g}")
-    oks = [o for o in (last_ok(r) for r in res) if o]
-    for key, name in (("U_pub_max", "publisher"), ("U_sub_max", "subscriber")):
-        vals = sorted(o[key] for o in oks)
-        if vals:
-            print(f"  highest {name} utilization at the last step with every limit met: "
-                  f"min {vals[0]:.3f}, median {statistics.median(vals):.3f}, max {vals[-1]:.3f}")
-    gaps = [r["limits"]["sub_util"] - r["limits"]["deadline"] for r in res
-            if r["limits"]["sub_util"] is not None and r["limits"]["deadline"] is not None]
-    if gaps:
-        print(f"  steps between the first deadline miss and subscriber utilization 1: "
-              f"median {statistics.median(gaps):g}, range {min(gaps)}..{max(gaps)}")
-    counts = {}
-    for r in res:
-        counts[first_limit(r)] = counts.get(first_limit(r), 0) + 1
-    print("  first limit reached: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1])))
+    for p in pols:
+        print(f"  {QUEUE_NAME[p]}:")
+        oks = [o for o in (last_ok(r, p) for r in res) if o]
+        for key, name in (("U_pub_max", "publisher"), ("U_sub_max", "subscriber")):
+            vals = sorted(o[key] for o in oks)
+            if vals:
+                print(f"    highest {name} utilization at the last step with every limit met: "
+                      f"min {vals[0]:.3f}, median {statistics.median(vals):.3f}, max {vals[-1]:.3f}")
+        dk = "deadline" + SUF[p]
+        gaps = [r["limits"]["sub_util"] - r["limits"][dk] for r in res
+                if r["limits"].get("sub_util") is not None and r["limits"].get(dk) is not None]
+        if gaps:
+            print(f"    steps between the first deadline miss and subscriber utilization 1: "
+                  f"median {statistics.median(gaps):g}, range {min(gaps)}..{max(gaps)}")
+        counts = {}
+        for r in res:
+            counts[first_limit(r, p)] = counts.get(first_limit(r, p), 0) + 1
+        print("    first limit reached: " + ", ".join(f"{k} {v}" for k, v in
+                                                     sorted(counts.items(), key=lambda kv: -kv[1])))
     stops = {}
     for r in res:
         stops[r["stop"]] = stops.get(r["stop"], 0) + 1
@@ -707,9 +979,11 @@ def main(argv: list[str] | None = None) -> int:
     write_csv([x for r in res for x in r["nodes"]], paths[3])
     ps.paper()
     paths += [survival(sp, res, os.path.join(out, f"{n}_survival.pdf")),
-              growth(sp, res, os.path.join(out, f"{n}_growth.pdf")),
-              limits_plot(sp, res, os.path.join(out, f"{n}_limits.pdf"))]
+              utilization_plot(sp, res, os.path.join(out, f"{n}_utilization.pdf")),
+              response_plot(sp, res, os.path.join(out, f"{n}_response.pdf")),
+              e2e_plot(sp, res, os.path.join(out, f"{n}_e2e.pdf"))]
     if sp["mode"] == "data":
+        paths.append(limits_plot(sp, res, os.path.join(out, f"{n}_limits.pdf")))
         paths.append(size_plot(sp, res, os.path.join(out, f"{n}_size.pdf")))
     summary(sp, res)
     for p in paths:

@@ -1,6 +1,9 @@
 """Subscriber response-time analysis (priority queue, non-preemptive) with jitter,
 and the end-to-end delay.
 
+Two queue policies at the subscriber: "priority" (below, the default) and "fifo"
+(analyse_transaction_fifo).
+
 Per subscriber transaction Gamma'_{k,m} (instances q = 1, ..., q_max):
     W'_{k,m}     sum of the four task WCETs
     B'_{k,m}     max W' over lp(k,m), 0 if lp(k,m) is empty
@@ -115,13 +118,42 @@ def analyse_transaction(sub: Subscriber, t: SubTransaction, J: dict[int, int]) -
     return res
 
 
-def analyse_subscriber(sub: Subscriber, J: dict[int, int]) -> list[SubResult]:
-    return [analyse_transaction(sub, t, J) for t in sub.transactions]
+def analyse_transaction_fifo(sub: Subscriber, t: SubTransaction, J: dict[int, int]) -> SubResult:
+    """FIFO-based queue (non-preemptive, run to completion in arrival order):
+        omega'_{k,m} = sum over Gamma'_{k,n} of E'_k, n != m, of
+                           (floor((T'_{k,m} + J'_{k,n}) / T'_{k,n}) + 1) W'_{k,n}
+                       + floor((T'_{k,m} + J'_{k,m}) / T'_{k,m}) W'_{k,m}
+        R^s_{k,m}    = omega'_{k,m} + J'_{k,m} + W'_{k,m}
+    The bound is valid if every transaction of E'_k satisfies R^s <= T'; a utilization of
+    E'_k >= 1 is reported as overload."""
+    Jm = J[t.writer_group_id]
+    U = sum((Fraction(x.W, x.T) for x in sub.transactions), Fraction(0))
+    res = SubResult(k=sub.k, m=t.m, writer_group_id=t.writer_group_id, p=t.p, rho=t.rho,
+                    T=t.T, J=Jm, W=t.W, B=0, U=str(U), status="overload")
+    if U >= 1:
+        return res
+    om = sum(((t.T + J[x.writer_group_id]) // x.T + 1) * x.W
+             for x in sub.transactions if x.writer_group_id != t.writer_group_id)
+    om += ((t.T + Jm) // t.T) * t.W                       # earlier instances of the transaction itself
+    R = om + Jm + t.W
+    res.q_max, res.omega, res.R_q, res.R, res.worst_q = 1, [om], [R], R, 1
+    res.status = "ok" if R <= t.T else "deadline_miss"
+    return res
 
 
-def analyse_subscribers(system: System) -> dict[int, list[SubResult]]:
+POLICIES = ("priority", "fifo")
+
+
+def analyse_subscriber(sub: Subscriber, J: dict[int, int], policy: str = "priority") -> list[SubResult]:
+    if policy not in POLICIES:
+        raise ValueError(f"subscriber queue policy must be one of {POLICIES}, got {policy!r}")
+    f = analyse_transaction_fifo if policy == "fifo" else analyse_transaction
+    return [f(sub, t, J) for t in sub.transactions]
+
+
+def analyse_subscribers(system: System, policy: str = "priority") -> dict[int, list[SubResult]]:
     J = {wgid: msg.J for wgid, msg in system.network.items()}
-    return {sub.k: analyse_subscriber(sub, J) for sub in system.subscribers}
+    return {sub.k: analyse_subscriber(sub, J, policy) for sub in system.subscribers}
 
 
 def analyse_e2e(system: System, pub_results: dict[int, list[WGResult]],
@@ -151,7 +183,8 @@ def analyse_e2e(system: System, pub_results: dict[int, list[WGResult]],
     return out
 
 
-def analyse_all(system: System):
+def analyse_all(system: System, policy: str = "priority"):
+    """Publisher, subscriber (queue policy "priority" or "fifo") and end-to-end results."""
     pub = analyse_system(system)
-    sub = analyse_subscribers(system)
+    sub = analyse_subscribers(system, policy)
     return pub, sub, analyse_e2e(system, pub, sub)

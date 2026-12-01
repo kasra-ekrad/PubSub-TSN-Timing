@@ -68,14 +68,21 @@ def test_scaling_runs(tmp_path):
         for r in res:
             xs = [s["x"] for s in r["steps"]]
             assert xs == list(range(xs[0], xs[0] + len(xs)))                 # no step skipped
-            d = r["limits"]["deadline"]
-            if d is not None:                                                # exes only up to the miss
+            dls = [v for k, v in r["limits"].items() if k.startswith("deadline")]
+            if all(v is not None for v in dls):                              # exes until every policy missed
+                d = max(dls)
                 assert all(s["network"] == (1 if s["x"] <= d else 0) for s in r["steps"])
                 assert max(w["x"] for w in r["wgs"]) == d
+            if "fifo" in r["policies"]:                                      # both policies, same network
+                fd = r["limits"]["deadline_fifo"]
+                assert all(s.get("Rs_fifo_mean") is None for s in r["steps"] if fd is not None and s["x"] > fd)
+                assert any(s.get("Rs_fifo_mean") is not None for s in r["steps"])
+                assert all(w["RN"] is None or ("Rs_fifo" in w) for w in r["wgs"])
             for k in ("pub_util", "sub_util"):                               # limits match the steps
                 key = {"pub_util": "U_pub_max", "sub_util": "U_sub_max"}[k]
                 first = next((s["x"] for s in r["steps"] if s[key] >= 1), None)
                 assert r["limits"][k] == first
-        for f in ("limits.csv", "steps.csv", "wgs.csv", "nodes.csv", "survival.pdf", "growth.pdf", "limits.pdf"):
+        for f in ("limits.csv", "steps.csv", "wgs.csv", "nodes.csv", "survival.pdf", "utilization.pdf",
+                  "response.pdf", "e2e.pdf") + (("limits.pdf",) if name == "scaling_data" else ()):
             assert (out / f"{name}_{f}").is_file()
         assert not any(n.startswith("Experiment") for n in os.listdir(out))   # folders removed

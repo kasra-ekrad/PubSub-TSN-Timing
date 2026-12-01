@@ -220,6 +220,11 @@ time, round robin over the publishers and in turn over the two subscribers. Per 
 utilization of every node, R^p, and (exes, until the first deadline miss) R^N, J', R^s and R of
 every transaction. Limits per seed: publisher utilization >= 1, subscriber utilization >= 1,
 first deadline miss (R^p, AVB, J', R^s or end-to-end R > T).
+`scaling_count.yaml` sets `subscriber_policies: [priority, fifo]`: every step is analysed with a
+priority-based and a FIFO-based subscriber queue on the same network results (columns with the
+suffix `_fifo`; the deadline limit once per policy; the plots show both). FIFO:
+omega' = sum over n != m of (floor((T'_m + J'_n) / T'_n) + 1) W'_n + floor((T'_m + J'_m) / T'_m) W'_m,
+R^s = omega' + J'_m + W'_m (`subscriber_rta.analyse_transaction_fifo`).
 
 ```
 python scaling_study.py experiments/scaling_data.yaml --jobs 4      # -> results/scaling_data/
@@ -229,11 +234,11 @@ python scaling_study.py experiments/scaling_count.yaml --plot-only
 ```
 
 Writes `<name>_limits.csv` (per seed), `_steps.csv` (per step), `_wgs.csv` (per transaction),
-`_nodes.csv` (per node), and `_survival.pdf` (share of the systems that pass each check),
-`_growth.pdf` (utilization of the busiest publisher and subscriber; average R^p, R^N, R^s, R
-per transaction; median over the systems and 25-75 %),
-`_limits.pdf` (utilization of the busiest publisher and subscriber at the last step where every
-check passes), `_size.pdf` (data mode).
+`_nodes.csv` (per node), and `_survival.pdf` (success rate: share of the systems that pass each
+check), `_utilization.pdf` (utilization in % of the busiest publisher and subscriber),
+`_response.pdf` (R^p, R^N and R^s averaged over the transactions of each system) and `_e2e.pdf`
+(end-to-end R); median over the systems and 25-75 %, dashed lines with one point per step.
+Data mode also writes `_limits.pdf` and `_size.pdf`.
 
 ## Generating a system
 
