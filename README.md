@@ -302,3 +302,18 @@ The scenario gives the topology (links and which end nodes are publishers, subsc
 - End-to-end: R = R^p + R^max + R^s. J' is not subtracted: R^s is measured from the earliest arrival and already contains J', so the jitter appears in both R^max and R^s (a safe, more pessimistic bound).
 - Instance numbering: publisher q is 0-based (q = 0..Q−1); subscriber q is 1-based (q = 1..q_max).
 - Exit code is 0 only if every publisher WG and subscriber transaction is `ok`.
+
+## Packing study (publisher only)
+
+`python packing_study.py experiments/packing.yaml [--out results/packing] [--plot-only]`
+
+One publisher, the same variables packed into WriterGroups in three ways. Per seed, a stream of
+variables gets required periods drawn from `periods` (default 2, 5, 10, 20 ms), and the
+publisher's WCET costs are drawn once from the scenario's `wcet.publisher` ranges (the same for
+every packing). For every N in `variables`, the first N variables are packed as `one` (one WG at
+the shortest required period), `per_period` (one WG per required period) or `per_variable` (one WG
+per variable); one DSM per WG, priorities rate monotonic. Only the publisher analysis runs.
+Outputs: `packing_results.csv` (per seed, N and packing: utilization, largest R^p and R^p/T,
+R^p of the shortest-period WG, schedulable), `packing_schedulability.pdf` (share of seeds with
+every R^p <= T, against N) and `packing_worst_R.pdf` (largest R^p over seeds and WGs, against N;
+a line ends where a seed is overloaded).

@@ -746,7 +746,8 @@ def response_plot(sp: dict, res: list[dict], path: str) -> str:
     ax.set_xlabel(XLABEL[sp["mode"]])
     ax.set_ylabel("Response time (µs)")
     _mesh(ax, 1.25, 500, x_major=5, y_major=2000)
-    ax.legend(loc="upper left", bbox_to_anchor=(0.33, 1.0), fontsize=7, handlelength=2.6, frameon=True, facecolor="white", edgecolor="none", framealpha=1)
+    ax.legend(loc="upper right", ncols=2, borderaxespad=0.15, fontsize=7, handlelength=2.6, columnspacing=1.0,
+              labelspacing=0.25, frameon=True, facecolor="white", edgecolor="none", framealpha=1)
     return ps.save(fig, path)
 
 

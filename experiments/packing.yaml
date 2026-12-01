@@ -1,0 +1,22 @@
+# Packing study: the same data on one publisher, packed into WriterGroups in three ways
+# (publisher analysis only: no network, no subscriber, no exes).
+#   python packing_study.py experiments/packing.yaml [--out results/packing]
+#
+# Per seed: a stream of variables, each with a required period drawn from `periods`, and one
+# draw of the publisher's WCET costs from the scenario's ranges (the same costs for every
+# packing, so only the packing differs). For every N in `variables`, the first N variables
+# are packed as
+#   one          one WG with all N variables, sent at the shortest required period
+#   per_period   one WG per required period, with the variables of that period
+#   per_variable one WG per variable, at its own period
+# One DSM per WG; every NM fits the MTU. Priorities: shorter period first (then WG id).
+
+name: packing
+scenario: ../scenario.yaml          # WCET ranges (wcet.publisher) and network settings
+seeds: [1, 100]
+
+periods: [2000, 5000, 10000, 20000] # required periods of the variables [us], drawn uniformly
+type: Float                         # type of every variable
+variables: {from: 4, to: 363, step: 4}   # N (the last value is always included); 363 Float
+                                         # fill one NM up to the MTU (IP packet of 1500 bytes)
+packings: [one, per_period, per_variable]
